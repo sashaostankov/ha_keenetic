@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import logging
 from ipaddress import ip_address
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
-from urllib.parse import ParseResult, urlparse
+
+from test_router_response import (
+    ClientError, KeeneticAddressError, KeeneticAuthError, KeeneticFingerprintError,
+    KeeneticTokenFormatError, KeeneticTokenRejected, parse_router_address,
+)
 
 
 CONFIG_FLOW = (
@@ -24,14 +29,19 @@ CONF_PORT = "port"
 CONF_ROUTER_SERIAL = "router_serial"
 CONF_SSL = "ssl"
 CONF_USERNAME = "username"
+CONF_AUTH_METHOD = "auth_method"
+CONF_API_TOKEN = "api_token"
+CONF_VERIFY_SSL = "verify_ssl"
 
 
 class _VoluptuousStub:
     """Keep form construction observable without importing voluptuous."""
 
     @staticmethod
-    def Required(key: str, default: object = None) -> str:
+    def Required(key: str, default: object = None, description: dict | None = None) -> str:
         return key
+
+    Optional = Required
 
     @staticmethod
     def Schema(fields: dict) -> dict:
@@ -44,13 +54,17 @@ def _load_flow_code() -> dict:
     helpers = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name in {
-            "_parse_router_address",
             "_host_from_address",
             "_matches_authenticated_router",
             "_same_serial",
             "_update_discovered_host",
+            "_connection_schema",
+            "_credentials_schema",
+            "_connection_data",
+            "_legacy_unique_id",
+            "_validate_connection",
         }
     ]
     config_flow = next(
@@ -62,19 +76,50 @@ def _load_flow_code() -> dict:
         node
         for node in config_flow.body
         if isinstance(node, ast.AsyncFunctionDef)
-        and node.name in {"async_step_ssdp", "async_step_user"}
+        and node.name in {
+            "async_step_ssdp", "async_step_user", "async_step_reauth_confirm"
+        }
+    ]
+    options_flow = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "OptionsFlow"
+    )
+    methods += [
+        node for node in options_flow.body
+        if isinstance(node, ast.AsyncFunctionDef)
+        and node.name in {"async_step_configure_connection", "async_step_save"}
     ]
     namespace = {
         "ip_address": ip_address,
-        "ParseResult": ParseResult,
-        "urlparse": urlparse,
+        "parse_router_address": parse_router_address,
         "vol": _VoluptuousStub,
         "cv": SimpleNamespace(string=str),
-        "config_entries": SimpleNamespace(SOURCE_SSDP="ssdp"),
+        "config_entries": SimpleNamespace(SOURCE_SSDP="ssdp", ConfigFlowResult=dict),
         "format_mac": lambda address: address,
         "get_api": AsyncMock(),
         "_LOGGER": logging.getLogger(__name__),
-        "STEP_USER_DATA_SCHEMA": {},
+        "asyncio": asyncio,
+        "ClientError": ClientError,
+        "ClientConnectorCertificateError": type("ClientConnectorCertificateError", (ClientError,), {}),
+        "ServerFingerprintMismatch": type("ServerFingerprintMismatch", (ClientError,), {}),
+        "KeeneticAddressError": KeeneticAddressError,
+        "KeeneticFingerprintError": KeeneticFingerprintError,
+        "KeeneticAuthError": KeeneticAuthError,
+        "KeeneticTokenFormatError": KeeneticTokenFormatError,
+        "KeeneticTokenRejected": KeeneticTokenRejected,
+        "Router": object,
+        "Any": object,
+        "SelectSelector": lambda config: config,
+        "SelectSelectorConfig": dict,
+        "TextSelector": lambda config: config,
+        "TextSelectorConfig": dict,
+        "TextSelectorType": SimpleNamespace(PASSWORD="password"),
+        "AUTH_PASSWORD": "password",
+        "AUTH_TOKEN": "token",
+        "CONF_API_TOKEN": CONF_API_TOKEN,
+        "CONF_AUTH_METHOD": CONF_AUTH_METHOD,
+        "CONF_VERIFY_SSL": CONF_VERIFY_SSL,
+        "CONF_TLS_FINGERPRINT": "tls_fingerprint",
         "CONF_HOST": CONF_HOST,
         "CONF_PASSWORD": CONF_PASSWORD,
         "CONF_PORT": CONF_PORT,
@@ -98,6 +143,12 @@ class _FakeFlow:
             config_entries=SimpleNamespace(async_update_entry=Mock())
         )
         self.handle_without_id = AsyncMock()
+        self.async_step_init = AsyncMock(return_value={"type": "menu"})
+        self.async_update_reload_and_abort = Mock(return_value={"type": "abort"})
+        self.hass.config_entries.async_schedule_reload = Mock()
+
+    def _get_reauth_entry(self):
+        return self.entries[0]
 
     async def async_set_unique_id(self, unique_id: str) -> None:
         self.unique_id = unique_id
@@ -140,9 +191,9 @@ def _router(serial: str = "SERIAL-123"):
     return SimpleNamespace(
         mac="aa:bb:cc:dd:ee:ff",
         serial_number=serial,
-        show_version=AsyncMock(
-            return_value={"vendor": "Keenetic", "model": "Test", "device": "Router"}
-        ),
+        vendor="Keenetic",
+        model="Test",
+        name_device="Router",
     )
 
 
@@ -161,8 +212,13 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
         self.code = _load_flow_code()
         self.code["get_api"].return_value = _router()
 
+    def _flow(self, **kwargs):
+        flow = _FakeFlow(**kwargs)
+        flow.async_step_user = self.code["async_step_user"].__get__(flow)
+        return flow
+
     async def test_new_ssdp_flow_preserves_discovery_unique_id_after_credentials(self):
-        flow = _FakeFlow()
+        flow = self._flow()
 
         form = await self.code["async_step_ssdp"](flow, _discovery())
         created = await self.code["async_step_user"](flow, _user_data())
@@ -181,7 +237,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
             unique_id="Keenetic Router aabbccddeeff",
             data=_user_data("http://192.0.2.20"),
         )
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](flow, _discovery())
 
@@ -195,7 +251,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
         existing = SimpleNamespace(
             unique_id="Keenetic Router aabbccddeeff", data=old_data
         )
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
         new_data = _user_data("http://192.0.2.20")
 
         form = await self.code["async_step_ssdp"](flow, _discovery())
@@ -219,7 +275,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
             unique_id="Keenetic Router aabbccddeeff",
             data=old_data,
         )
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](flow, _discovery())
 
@@ -241,7 +297,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
                 CONF_ROUTER_SERIAL: "serial-123",
             },
         )
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](flow, _discovery())
 
@@ -254,7 +310,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
             unique_id="Keenetic Router aabbccddeeff",
             data={**_user_data(), CONF_ROUTER_SERIAL: "SERIAL-123"},
         )
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
         discovery = _discovery(serial="")
         discovery.upnp["UDN"] = "uuid:router-123"
 
@@ -267,7 +323,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
     async def test_changed_host_cannot_claim_discovered_routers_id(self):
         """An edited SSDP form must not bind another router to the SSDP ID."""
         self.code["get_api"].return_value = _router(serial="OTHER-ROUTER")
-        flow = _FakeFlow()
+        flow = self._flow()
 
         await self.code["async_step_ssdp"](flow, _discovery())
         result = await self.code["async_step_user"](
@@ -290,7 +346,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
         existing = SimpleNamespace(
             unique_id="Keenetic Router aabbccddeeff", data=old_data
         )
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](flow, _discovery())
 
@@ -307,7 +363,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
             CONF_SSL: True,
         }
         existing = SimpleNamespace(unique_id="SERIAL-123", data=old_data)
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](flow, _discovery())
 
@@ -323,7 +379,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
         existing = SimpleNamespace(
             unique_id="Keenetic Router aabbccddeeff", data=old_data
         )
-        flow = _FakeFlow(entries=[existing], source="user")
+        flow = self._flow(entries=[existing], source="user")
 
         result = await self.code["async_step_user"](
             flow, _user_data("http://192.0.2.20")
@@ -342,7 +398,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
                     CONF_ROUTER_SERIAL: "SERIAL-123",
                 }
                 existing = SimpleNamespace(unique_id=unique_id, data=old_data)
-                flow = _FakeFlow(entries=[existing])
+                flow = self._flow(entries=[existing])
 
                 result = await self.code["async_step_ssdp"](
                     flow, _discovery(f"[{address}]")
@@ -360,7 +416,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
             unique_id="Keenetic Router aabbccddeeff",
             data=_user_data(f"http://{address}"),
         )
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](
             flow, _discovery(f"[{address}]")
@@ -377,7 +433,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
             CONF_ROUTER_SERIAL: "SERIAL-123",
         }
         existing = SimpleNamespace(unique_id="SERIAL-123", data=old_data)
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](
             flow, _discovery("[2001:db8::20]")
@@ -400,7 +456,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
                         unique_id=unique_id,
                         data={**_user_data(f"http://{old_host}"), CONF_ROUTER_SERIAL: "SERIAL-123"},
                     )
-                    flow = _FakeFlow(entries=[existing])
+                    flow = self._flow(entries=[existing])
 
                     result = await self.code["async_step_ssdp"](
                         flow, _discovery(discovered_host)
@@ -414,7 +470,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
             unique_id="Keenetic Router aabbccddeeff",
             data=_user_data("http://[2001:0DB8:0000:0000:0000:0000:0000:0010]"),
         )
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](
             flow, _discovery("[2001:db8::10]")
@@ -429,7 +485,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
                 existing = SimpleNamespace(
                     unique_id="SERIAL-123", data=_user_data(address)
                 )
-                flow = _FakeFlow(entries=[existing])
+                flow = self._flow(entries=[existing])
 
                 result = await self.code["async_step_ssdp"](flow, _discovery())
 
@@ -440,7 +496,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
         existing = SimpleNamespace(
             unique_id="OTHER-ROUTER", data=_user_data("http://[broken")
         )
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](flow, _discovery())
 
@@ -450,7 +506,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
     async def test_changed_ipv6_host_preserves_embedded_port(self):
         old_data = _user_data("https://[2001:db8::10]:8443/router")
         existing = SimpleNamespace(unique_id="SERIAL-123", data=old_data)
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](
             flow, _discovery("[2001:db8::20]")
@@ -462,7 +518,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
         )
 
     async def test_new_ipv6_discovery_form_uses_bracketed_host(self):
-        flow = _FakeFlow()
+        flow = self._flow()
         with patch.object(
             _VoluptuousStub, "Required", side_effect=_VoluptuousStub.Required
         ) as required:
@@ -476,7 +532,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
     async def test_invalid_ssdp_location_aborts_without_exception(self):
         for location in ("http://[broken", "http://192.0.2.20:bad/description.xml"):
             with self.subTest(location=location):
-                flow = _FakeFlow()
+                flow = self._flow()
                 discovery = _discovery()
                 discovery.ssdp_location = location
 
@@ -487,7 +543,7 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
     async def test_ipv4_advertisement_repairs_legacy_ipv6_without_switching_family(self):
         old_data = _user_data("http://2001:db8::10")
         existing = SimpleNamespace(unique_id="SERIAL-123", data=old_data)
-        flow = _FakeFlow(entries=[existing])
+        flow = self._flow(entries=[existing])
 
         result = await self.code["async_step_ssdp"](flow, _discovery())
 
@@ -504,3 +560,122 @@ class DiscoveryFlowTests(IsolatedAsyncioTestCase):
         ):
             with self.subTest(address=address):
                 self.assertEqual(self.code["_host_from_address"](address), expected)
+
+    async def test_token_setup_saves_trimmed_token_without_password(self):
+        flow = self._flow(source="user")
+        user_input = {
+            **_user_data(), CONF_AUTH_METHOD: "token", CONF_API_TOKEN: " test-token ",
+        }
+        created = await flow.async_step_user(user_input)
+        self.assertEqual(created["type"], "create_entry")
+        self.assertEqual(created["data"][CONF_API_TOKEN], "test-token")
+        self.assertNotIn(CONF_PASSWORD, created["data"])
+        self.assertNotIn(CONF_USERNAME, created["data"])
+        self.assertNotIn(CONF_PASSWORD, self.code["get_api"].call_args.args[1])
+
+    async def test_token_setup_without_token_does_not_connect(self):
+        flow = self._flow(source="user")
+        form = await flow.async_step_user({**_user_data(), CONF_AUTH_METHOD: "token"})
+        self.assertEqual(form["errors"], {"base": "invalid_token"})
+        self.code["get_api"].assert_not_awaited()
+
+    async def test_connection_errors_are_translated_without_showing_secrets(self):
+        for error, key in (
+            (KeeneticAuthError("test-token"), "invalid_auth"),
+            (KeeneticTokenFormatError("test-token"), "invalid_token"),
+            (KeeneticTokenRejected(401, "/rci/show/identification"), "token_unauthorized"),
+            (KeeneticTokenRejected(403, "/rci/show/system"), "token_forbidden"),
+            (ClientError("test-token"), "cannot_connect"),
+            (KeeneticAddressError("test-token"), "invalid_address"),
+            (KeeneticFingerprintError("test-token"), "invalid_fingerprint"),
+            (self.code["ClientConnectorCertificateError"]("test-token"), "invalid_certificate"),
+            (self.code["ServerFingerprintMismatch"]("test-token"), "invalid_certificate"),
+            (asyncio.TimeoutError(), "cannot_connect"),
+            (ValueError("test-token"), "unknown"),
+        ):
+            with self.subTest(key=key):
+                self.code["get_api"].side_effect = error
+                flow = self._flow(source="user")
+                form = await flow.async_step_user({
+                    **_user_data(), CONF_AUTH_METHOD: "token", CONF_API_TOKEN: "test-token",
+                })
+                self.assertEqual(form["errors"], {"base": key})
+                self.assertNotIn("test-token", repr(form))
+
+    async def test_options_switch_to_password_and_save_removes_old_token(self):
+        saved = {
+            CONF_HOST: "http://192.0.2.20", CONF_PORT: 80, CONF_AUTH_METHOD: "token",
+            CONF_API_TOKEN: "old-test-token", CONF_ROUTER_SERIAL: "SERIAL-123",
+        }
+        flow = self._flow()
+        flow.config_entry = SimpleNamespace(data=saved, entry_id="test", update_listeners=[])
+        flow._data = dict(saved)
+        flow._options = {"scan_interval": 30}
+        result = await self.code["async_step_configure_connection"](
+            flow, {**_user_data(), CONF_AUTH_METHOD: "password"},
+        )
+        self.assertEqual(result["type"], "menu")
+        flow.hass.config_entries.async_update_entry.assert_not_called()
+        result = await self.code["async_step_save"](flow)
+        self.assertEqual(result["data"], {"scan_interval": 30})
+        updated = flow.hass.config_entries.async_update_entry.call_args.kwargs["data"]
+        self.assertEqual(updated[CONF_PASSWORD], "password")
+        self.assertEqual(updated[CONF_ROUTER_SERIAL], "SERIAL-123")
+        self.assertNotIn(CONF_API_TOKEN, updated)
+
+    async def test_options_can_clear_previous_port_and_certificate_fingerprint(self):
+        flow = self._flow()
+        flow._data = {
+            CONF_HOST: "https://192.0.2.20", CONF_PORT: 8443, "tls_fingerprint": "ab" * 32,
+        }
+        await self.code["async_step_configure_connection"](
+            flow, {CONF_HOST: "https://192.0.2.20", CONF_VERIFY_SSL: True},
+        )
+        self.assertNotIn(CONF_PORT, flow._data)
+        self.assertNotIn("tls_fingerprint", flow._data)
+
+    async def test_reauth_switches_old_entry_to_token_at_original_address(self):
+        entry = SimpleNamespace(
+            data={**_user_data(), CONF_ROUTER_SERIAL: "SERIAL-123"},
+            unique_id="Keenetic Router aabbccddeeff",
+            update_listeners=[],
+        )
+        flow = self._flow(entries=[entry], source="reauth")
+        form = await self.code["async_step_reauth_confirm"](flow)
+        self.assertEqual(form["step_id"], "reauth_confirm")
+        self.assertNotIn(CONF_HOST, form["data_schema"])
+        await self.code["async_step_reauth_confirm"](
+            flow, {CONF_AUTH_METHOD: "token", CONF_API_TOKEN: "new-test-token"},
+        )
+        updated = flow.async_update_reload_and_abort.call_args.kwargs["data"]
+        self.assertEqual(updated[CONF_HOST], entry.data[CONF_HOST])
+        self.assertEqual(updated[CONF_API_TOKEN], "new-test-token")
+        self.assertNotIn(CONF_PASSWORD, updated)
+        self.assertIs(flow.async_update_reload_and_abort.call_args.args[0], entry)
+
+    async def test_reauth_refuses_a_different_router(self):
+        entry = SimpleNamespace(data={**_user_data(), CONF_ROUTER_SERIAL: "SERIAL-123"})
+        flow = self._flow(entries=[entry], source="reauth")
+        self.code["get_api"].return_value = _router(serial="OTHER-ROUTER")
+
+        result = await self.code["async_step_reauth_confirm"](
+            flow, {CONF_AUTH_METHOD: "token", CONF_API_TOKEN: "new-test-token"},
+        )
+
+        self.assertEqual(result, {"type": "abort", "reason": "wrong_router"})
+        flow.async_update_reload_and_abort.assert_not_called()
+
+    async def test_discovery_does_not_send_saved_token_to_new_address(self):
+        entry = SimpleNamespace(
+            unique_id="SERIAL-123",
+            data={
+                CONF_HOST: "https://192.0.2.10", CONF_AUTH_METHOD: "token",
+                CONF_API_TOKEN: "test-token",
+            },
+        )
+        flow = self._flow(entries=[entry])
+        result = await self.code["async_step_ssdp"](flow, _discovery())
+
+        self.assertEqual(result, {"type": "abort", "reason": "already_configured"})
+        flow.hass.config_entries.async_update_entry.assert_not_called()
+        self.code["get_api"].assert_not_awaited()

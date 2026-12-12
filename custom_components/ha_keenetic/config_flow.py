@@ -1,34 +1,57 @@
 """The Keenetic API Config flow."""
 
+import asyncio
 import logging
+
+from aiohttp import ClientConnectorCertificateError, ClientError, ServerFingerprintMismatch
 from ipaddress import ip_address
 import voluptuous as vol
 from typing import Any
 import operator
-from urllib.parse import ParseResult, urlparse
 
 from homeassistant import config_entries
 from homeassistant.core import callback
 import homeassistant.helpers.config_validation as cv
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.device_registry import format_mac
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 from homeassistant.const import (
     CONF_HOST,
     CONF_PASSWORD,
     CONF_SCAN_INTERVAL,
     CONF_SSL,
+    CONF_VERIFY_SSL,
     CONF_USERNAME,
     CONF_PORT,
 )
 
 from . import get_api
 from .const import (
+    AUTH_PASSWORD,
+    AUTH_TOKEN,
+    CONF_API_TOKEN,
+    CONF_AUTH_METHOD,
+    CONF_TLS_FINGERPRINT,
     DOMAIN,
     COORD_FULL,
     COORD_RC_INTERFACE,
 )
-from .keenetic import Router
+from .keenetic import (
+    KeeneticAddressError,
+    KeeneticAuthError,
+    KeeneticFingerprintError,
+    KeeneticTokenFormatError,
+    KeeneticTokenRejected,
+    Router,
+    parse_router_address,
+)
 from .const import (
     DEFAULT_SCAN_INTERVAL, 
     MIN_SCAN_INTERVAL,
@@ -54,34 +77,9 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
-def _parse_router_address(address: str | None) -> ParseResult | None:
-    """Parse saved addresses, including legacy unbracketed IPv6 literals."""
-    if not address:
-        return None
-    try:
-        parsed = urlparse(address if "://" in address else f"//{address}")
-        userinfo, separator, authority = parsed.netloc.rpartition("@")
-        if not separator:
-            authority = parsed.netloc
-        if not authority.startswith("[") and authority.count(":") > 1:
-            # An unbracketed IPv6 literal has no unambiguous embedded port.
-            # Keep its full address; the entry's separate port is unchanged.
-            ip_address(authority)
-            prefix = f"{userinfo}@" if separator else ""
-            parsed = parsed._replace(netloc=f"{prefix}[{authority}]")
-        if not parsed.hostname:
-            return None
-        # urllib defers invalid-port errors until this property is accessed.
-        if parsed.port is not None and not 0 < parsed.port <= 65535:
-            return None
-        return parsed
-    except (TypeError, ValueError):
-        return None
-
-
 def _host_from_address(address: str | None) -> str | None:
     """Extract a normalized host without letting a bad saved URL break SSDP."""
-    parsed = _parse_router_address(address)
+    parsed = parse_router_address(address)
     if parsed is None:
         return None
     try:
@@ -110,10 +108,13 @@ def _same_serial(left: str | None, right: str | None) -> bool:
 
 def _update_discovered_host(hass, entry, hostname: str) -> None:
     """Repair legacy URLs and follow address changes within the saved IP family."""
+    # An unauthenticated advertisement must not move a saved API token.
+    if entry.data.get(CONF_AUTH_METHOD) == AUTH_TOKEN:
+        return
     old_address = entry.data.get(CONF_HOST)
     if not old_address:
         return
-    parsed = _parse_router_address(old_address)
+    parsed = parse_router_address(old_address)
     old_host = _host_from_address(old_address)
     new_host = _host_from_address(hostname)
     if parsed is None or old_host is None or new_host is None:
@@ -129,7 +130,8 @@ def _update_discovered_host(hass, entry, hostname: str) -> None:
             return
         # Repair a legacy literal even when the advertisement uses IPv4.
         new_host = old_host
-    scheme = parsed.scheme or ("https" if entry.data.get(CONF_SSL) else "http")
+    legacy_ssl = CONF_VERIFY_SSL not in entry.data and entry.data.get(CONF_SSL)
+    scheme = parsed.scheme or ("https" if legacy_ssl else "http")
     host = f"[{new_host}]" if ":" in new_host else new_host
     userinfo = parsed.netloc.rpartition("@")[0] + "@" if "@" in parsed.netloc else ""
     netloc = f"{userinfo}{host}"
@@ -144,15 +146,91 @@ def _update_discovered_host(hass, entry, hostname: str) -> None:
     )
 
 
-STEP_USER_DATA_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_USERNAME, default='admin'): cv.string,
-        vol.Required(CONF_PASSWORD, default=''): cv.string,
-        vol.Required(CONF_HOST, default='http://192.168.1.1'): str,
-        vol.Required(CONF_PORT, default=80): int,
-        vol.Required(CONF_SSL, default=False): bool,
+def _credentials_schema(defaults):
+    """Offer both methods without sending saved secrets to the frontend."""
+    secret = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+    return {
+        vol.Required(
+            CONF_AUTH_METHOD, default=defaults.get(CONF_AUTH_METHOD, AUTH_PASSWORD)
+        ): SelectSelector(
+            SelectSelectorConfig(
+                options=[AUTH_PASSWORD, AUTH_TOKEN], translation_key="auth_method"
+            )
+        ),
+        vol.Optional(CONF_USERNAME, default=defaults.get(CONF_USERNAME, "admin")): cv.string,
+        vol.Optional(CONF_PASSWORD): secret,
+        vol.Optional(CONF_API_TOKEN): secret,
     }
-)
+
+
+def _connection_schema(defaults):
+    """Build the connection form for manual setup, SSDP, and options."""
+    return vol.Schema(
+        {
+            vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "http://192.168.1.1")): str,
+            vol.Optional(
+                CONF_PORT, description={"suggested_value": defaults[CONF_PORT]}
+                if defaults.get(CONF_PORT) is not None else None,
+            ): int,
+            vol.Required(CONF_VERIFY_SSL, default=defaults.get(CONF_VERIFY_SSL, True)): bool,
+            vol.Optional(
+                CONF_TLS_FINGERPRINT,
+                description={"suggested_value": defaults[CONF_TLS_FINGERPRINT]}
+                if defaults.get(CONF_TLS_FINGERPRINT) else None,
+            ): str,
+            **_credentials_schema(defaults),
+        }
+    )
+
+
+def _connection_data(saved, submitted):
+    """Replace credentials as a unit and keep unrelated entry data."""
+    data = {**saved, **submitted}
+    if CONF_HOST in submitted:
+        for key in (CONF_PORT, CONF_TLS_FINGERPRINT):
+            if key not in submitted:
+                data.pop(key, None)
+    for key in (CONF_USERNAME, CONF_PASSWORD, CONF_API_TOKEN):
+        data.pop(key, None)
+    if data.get(CONF_AUTH_METHOD, AUTH_PASSWORD) == AUTH_TOKEN:
+        token = submitted.get(CONF_API_TOKEN, "").strip()
+        if not token:
+            raise KeeneticTokenFormatError("Missing Keenetic API token")
+        data[CONF_API_TOKEN] = token
+    else:
+        data[CONF_USERNAME] = submitted.get(CONF_USERNAME, "admin")
+        data[CONF_PASSWORD] = submitted.get(CONF_PASSWORD, "")
+    return data
+
+
+def _legacy_unique_id(router: Router) -> str:
+    return f"{router.vendor} {router.name_device} {format_mac(router.mac).replace(':', '')}"
+
+
+async def _validate_connection(hass, saved, submitted):
+    """Return sanitized data, router identity, and a translated error key."""
+    try:
+        data = _connection_data(saved, submitted)
+        return data, await get_api(hass, data), None
+    except KeeneticAddressError:
+        return None, None, "invalid_address"
+    except KeeneticFingerprintError:
+        return None, None, "invalid_fingerprint"
+    except (ClientConnectorCertificateError, ServerFingerprintMismatch):
+        return None, None, "invalid_certificate"
+    except KeeneticTokenFormatError:
+        return None, None, "invalid_token"
+    except KeeneticTokenRejected as error:
+        # Setup uses fixed API paths. The exception holds only the path and status.
+        _LOGGER.warning("%s", error)
+        return None, None, "token_unauthorized" if error.status == 401 else "token_forbidden"
+    except KeeneticAuthError:
+        return None, None, "invalid_auth"
+    except (ClientError, asyncio.TimeoutError):
+        return None, None, "cannot_connect"
+    except Exception as error:
+        _LOGGER.warning("Unexpected Keenetic setup error (%s)", type(error).__name__)
+        return None, None, "unknown"
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -208,90 +286,83 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 _update_discovered_host(self.hass, entry, hostname)
                 return self.async_abort(reason="already_configured")
 
-        return self.async_show_form(
-            step_id="user",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_USERNAME, default="admin"): cv.string,
-                    vol.Required(CONF_PASSWORD, default=""): cv.string,
-                    vol.Required(
-                        CONF_HOST,
-                        default=f"http://[{hostname}]" if ":" in hostname else f"http://{hostname}",
-                    ): str,
-                    vol.Required(CONF_PORT, default=80): int,
-                    vol.Required(CONF_SSL, default=False): bool,
-                }
-            ),
-            description_placeholders={
-                "name": discovery_info.upnp.get("friendlyName", "Keenetic Router"),
-                "host": hostname,
-            },
-        )
+        self._discovered_host = f"http://[{hostname}]" if ":" in hostname else f"http://{hostname}"
+        return await self.async_step_user()
 
     async def async_step_user(self, user_input=None):
-        """Handle the initial step."""
+        """Add a router manually or complete SSDP discovery."""
+        discovered_host = getattr(self, "_discovered_host", None)
+        defaults = {CONF_HOST: discovered_host} if discovered_host else {}
         errors = {}
-        title = ""
+
         if user_input is not None:
-            try:
-                router = await get_api(self.hass, user_input)
-                keen = await router.show_version()
-
+            defaults.update(user_input)
+            data, router, error = await _validate_connection(self.hass, {}, user_input)
+            if error:
+                errors["base"] = error
+            else:
                 discovered_serial = getattr(self, "_discovered_serial", None)
-                if discovered_serial and router.serial_number and not _same_serial(
-                    discovered_serial, router.serial_number
-                ):
-                    # The host in the SSDP form is editable. Never assign the
-                    # discovered router's identity to a different router.
-                    _LOGGER.warning(
-                        "SSDP router serial differs from the authenticated router"
-                    )
-                    errors["base"] = "cannot_connect"
-                    return self.async_show_form(
-                        step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors
-                    )
-
-                title = f"{keen['vendor']} {keen['model']} {user_input['host']}"
-
-            except Exception as error:
-                _LOGGER.error('Keenetic Api Integration Exception - {}'.format(error))
-                errors['base'] = str(error)
-            if title != "":
-                legacy_unique_id: str = f"{keen['vendor']} {keen['device']} {format_mac(router.mac).replace(':', '')}"
                 serial_number = router.serial_number or None
+                if discovered_serial and serial_number and not _same_serial(discovered_serial, serial_number):
+                    _LOGGER.warning("SSDP router serial differs from the authenticated router")
+                    errors["base"] = "cannot_connect"
+                else:
+                    legacy_unique_id = _legacy_unique_id(router)
+                    if serial_number:
+                        data[CONF_ROUTER_SERIAL] = serial_number
+                    for entry in self._async_current_entries():
+                        if (
+                            _matches_authenticated_router(entry.unique_id, legacy_unique_id, serial_number)
+                            or _same_serial(entry.data.get(CONF_ROUTER_SERIAL), serial_number)
+                        ):
+                            if self.source == config_entries.SOURCE_SSDP:
+                                updated_data = _connection_data(entry.data, data)
+                                if updated_data != entry.data:
+                                    self.hass.config_entries.async_update_entry(
+                                        entry, data=updated_data
+                                    )
+                            return self.async_abort(reason="already_configured")
 
-                # A discovered flow already has a stable SSDP ID. Do not
-                # replace it with the historical MAC-based ID when the user
-                # submits the credentials form.
-                for entry in self._async_current_entries():
-                    if (
-                        _matches_authenticated_router(
-                            entry.unique_id, legacy_unique_id, serial_number
-                        )
-                        or _same_serial(entry.data.get(CONF_ROUTER_SERIAL), serial_number)
-                    ):
-                        if self.source == config_entries.SOURCE_SSDP:
-                            # Authentication proved this is the same router,
-                            # even if DHCP changed its host. Keep all existing
-                            # entity IDs by preserving the config entry ID.
-                            updated_data = {**entry.data, **user_input}
-                            if serial_number:
-                                updated_data[CONF_ROUTER_SERIAL] = serial_number
-                            if updated_data != entry.data:
-                                self.hass.config_entries.async_update_entry(
-                                    entry, data=updated_data
-                                )
-                        return self.async_abort(reason="already_configured")
+                    if self.unique_id is None:
+                        await self.async_set_unique_id(legacy_unique_id)
+                    self._abort_if_unique_id_configured()
+                    title = f"{router.vendor} {router.model} {data[CONF_HOST]}"
+                    return self.async_create_entry(title=title, data=data)
 
-                if self.unique_id is None:
-                    await self.async_set_unique_id(legacy_unique_id)
-                self._abort_if_unique_id_configured()
-                entry_data = dict(user_input)
-                if serial_number:
-                    entry_data[CONF_ROUTER_SERIAL] = serial_number
-                return self.async_create_entry(title=title, data=entry_data)
+        return self.async_show_form(
+            step_id="user", data_schema=_connection_schema(defaults), errors=errors
+        )
 
-        return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors)
+    async def async_step_reauth(self, entry_data):
+        """Ask for new credentials when the stored ones are refused."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input=None):
+        """Verify new credentials against the configured router and update the entry."""
+        entry = self._get_reauth_entry()
+        defaults = {**entry.data, **(user_input or {})}
+        errors = {}
+        if user_input is not None:
+            data, router, error = await _validate_connection(self.hass, entry.data, user_input)
+            if error:
+                errors["base"] = error
+            else:
+                serial = entry.data.get(CONF_ROUTER_SERIAL)
+                if serial and not _same_serial(serial, router.serial_number):
+                    return self.async_abort(reason="wrong_router")
+                if router.serial_number:
+                    data[CONF_ROUTER_SERIAL] = router.serial_number
+                if entry.update_listeners:
+                    if not self.hass.config_entries.async_update_entry(entry, data=data):
+                        self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                    return self.async_abort(reason="reauth_successful")
+                return self.async_update_reload_and_abort(entry, data=data)
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema(_credentials_schema(defaults)),
+            errors=errors,
+        )
 
     @staticmethod
     @callback
@@ -325,7 +396,10 @@ class OptionsFlow(config_entries.OptionsFlow):
         self.router = integration_data[COORD_FULL].router
 
         if self.router.hw_type != "router":
-            return await self.async_step_configure_other()
+            return self.async_show_menu(
+                step_id="init",
+                menu_options=["configure_connection", "configure_general", "save"],
+            )
 
         return self.async_show_menu(
             step_id="init",
@@ -347,46 +421,20 @@ class OptionsFlow(config_entries.OptionsFlow):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            new_data = dict(self._data)
-            new_data.update(user_input)
-            try:
-                await get_api(self.hass, new_data)
-            except Exception as error:
-                _LOGGER.error("Keenetic connection settings validation failed: %s", error)
-                errors["base"] = "cannot_connect"
+            data, router, error = await _validate_connection(self.hass, self._data, user_input)
+            if error:
+                errors["base"] = error
             else:
-                self._data = new_data
+                if router.serial_number:
+                    data[CONF_ROUTER_SERIAL] = router.serial_number
+                self._data = data
                 return await self.async_step_init()
 
         return self.async_show_form(
             step_id="configure_connection",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_HOST,
-                        default=self._data.get(CONF_HOST, "http://192.168.1.1"),
-                    ): str,
-                    vol.Required(
-                        CONF_PORT,
-                        default=self._data.get(CONF_PORT, 80),
-                    ): int,
-                    vol.Required(
-                        CONF_USERNAME,
-                        default=self._data.get(CONF_USERNAME, "admin"),
-                    ): cv.string,
-                    vol.Required(
-                        CONF_PASSWORD,
-                        default=self._data.get(CONF_PASSWORD, ""),
-                    ): cv.string,
-                    vol.Required(
-                        CONF_SSL,
-                        default=self._data.get(CONF_SSL, False),
-                    ): bool,
-                }
-            ),
+            data_schema=_connection_schema(self._data if user_input is None else user_input),
             errors=errors,
         )
-
 
     async def async_step_configure_general(
         self,
@@ -611,6 +659,8 @@ class OptionsFlow(config_entries.OptionsFlow):
                 self.config_entry,
                 data=self._data,
             )
+            if not self.config_entry.update_listeners:
+                self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
         return self.async_create_entry(title="", data=self._options)
 
     async def async_step_configure_other(

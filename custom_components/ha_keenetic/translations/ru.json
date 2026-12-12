@@ -3,20 +3,49 @@
     "abort": {
       "already_configured": "Устройство уже настроено!",
       "no_host": "При обнаружении не получен адрес роутера",
-      "not_keenetic": "Обнаруженное устройство не является роутером Keenetic"
+      "not_keenetic": "Обнаруженное устройство не является роутером Keenetic",
+      "wrong_router": "По этому адресу отвечает другой роутер",
+      "reauth_successful": "Учётные данные обновлены"
     },
     "step": {
       "user": {
         "data": {
           "host": "Хост",
           "port": "Порт",
+          "verify_ssl": "Проверять сертификат TLS",
+          "auth_method": "Способ входа",
           "username": "Логин",
           "password": "Пароль",
-          "ssl": "SSL сертификат",
-          "scan_interval": "Интервал сканирования (секунд)"
+          "api_token": "API-токен",
+          "tls_fingerprint": "Отпечаток сертификата TLS (SHA-256)"
         },
-        "description": "Введите свои учетные данные Keenetic."
+        "description": "Укажите IP-адрес или имя роутера и введите данные для выбранного способа входа. Для HTTPS добавьте https://.",
+        "data_description": {
+          "host": "Укажите IPv4, IPv6 или имя хоста. Для HTTPS добавьте https://.",
+          "port": "Пустое поле выбирает порт 80 для HTTP или 443 для HTTPS. Порт, явно указанный в адресе, имеет приоритет.",
+          "tls_fingerprint": "Необязательно. Возьмите отпечаток из доверенной копии сертификата роутера, если сертификат не проходит проверку по IP."
+        }
+      },
+      "reauth_confirm": {
+        "description": "Введите новые учётные данные для {name}.",
+        "data": {
+          "auth_method": "Способ входа",
+          "username": "Логин",
+          "password": "Пароль",
+          "api_token": "API-токен"
+        }
       }
+    },
+    "error": {
+      "invalid_auth": "Роутер отклонил авторизацию. Проверьте учётные данные и выбранный способ входа.",
+      "invalid_token": "Введите API-токен, скопированный из Keenetic.",
+      "token_unauthorized": "Keenetic не принял API-токен (HTTP 401).",
+      "token_forbidden": "Keenetic запретил доступ к запросу API (HTTP 403).",
+      "cannot_connect": "Не удалось подключиться",
+      "unknown": "Непредвиденная ошибка",
+      "invalid_address": "Укажите корректный адрес и порт HTTP или HTTPS.",
+      "invalid_certificate": "Не удалось проверить сертификат роутера. Проверьте адрес или указанный SHA-256-отпечаток.",
+      "invalid_fingerprint": "Для HTTPS укажите SHA-256-отпечаток из 64 шестнадцатеричных цифр."
     }
   },
   "options": {
@@ -25,7 +54,15 @@
       "not_supported_settings": "Дополнительные настройки доступны \n только для типа router! \n У вас {hw_type}"
     },
     "error": {
-      "cannot_connect": "Не удалось подключиться"
+      "invalid_auth": "Роутер отклонил авторизацию. Проверьте учётные данные и выбранный способ входа.",
+      "invalid_token": "Введите API-токен, скопированный из Keenetic.",
+      "token_unauthorized": "Keenetic не принял API-токен (HTTP 401).",
+      "token_forbidden": "Keenetic запретил доступ к запросу API (HTTP 403).",
+      "cannot_connect": "Не удалось подключиться",
+      "unknown": "Непредвиденная ошибка",
+      "invalid_address": "Укажите корректный адрес и порт HTTP или HTTPS.",
+      "invalid_certificate": "Не удалось проверить сертификат роутера. Проверьте адрес или указанный SHA-256-отпечаток.",
+      "invalid_fingerprint": "Для HTTPS укажите SHA-256-отпечаток из 64 шестнадцатеричных цифр."
     },
     "step": {
       "init": {
@@ -40,13 +77,21 @@
         }
       },
       "configure_connection": {
-        "description": "Измените параметры подключения к роутеру. Новые данные проверяются перед сохранением.",
+        "description": "Измените параметры подключения и введите данные для выбранного способа входа. Подключение будет проверено перед сохранением.",
         "data": {
           "host": "Адрес",
           "port": "Порт",
+          "verify_ssl": "Проверять сертификат TLS",
+          "auth_method": "Способ входа",
           "username": "Логин",
           "password": "Пароль",
-          "ssl": "Использовать SSL"
+          "api_token": "API-токен",
+          "tls_fingerprint": "Отпечаток сертификата TLS (SHA-256)"
+        },
+        "data_description": {
+          "host": "Укажите IPv4, IPv6 или имя хоста. Для HTTPS добавьте https://.",
+          "port": "Пустое поле выбирает порт 80 для HTTP или 443 для HTTPS. Порт, явно указанный в адресе, имеет приоритет.",
+          "tls_fingerprint": "Необязательно. Возьмите отпечаток из доверенной копии сертификата роутера, если сертификат не проходит проверку по IP."
         }
       },
       "configure_general": {
@@ -106,7 +151,73 @@
       }
     }
   },
+  "exceptions": {
+    "dns_router_unavailable": {
+      "message": "Выбранный экземпляр интеграции Keenetic недоступен."
+    },
+    "dns_read_failed": {
+      "message": "Не удалось прочитать статические DNS-записи с роутера Keenetic."
+    },
+    "dns_invalid_domain": {
+      "message": "Введите допустимое DNS-имя, например nas.example. Для имён на национальных языках используйте Punycode."
+    },
+    "dns_invalid_address": {
+      "message": "Введите корректный IPv4-адрес, например 192.0.2.10."
+    },
+    "dns_write_failed": {
+      "message": "Роутер Keenetic не подтвердил изменение DNS-записи."
+    },
+    "dns_persist_failed": {
+      "message": "Роутер Keenetic принял изменение, но сохранение конфигурации не подтверждено."
+    }
+  },
   "services": {
+    "list_dns_records": {
+      "name": "Получить статические DNS-записи",
+      "description": "Прочитать локальные статические DNS-записи, настроенные на роутере Keenetic.",
+      "fields": {
+        "entry_id": {
+          "name": "Интеграция",
+          "description": "Экземпляр интеграции Keenetic для нужного роутера."
+        }
+      }
+    },
+    "create_dns_record": {
+      "name": "Создать статическую DNS-запись",
+      "description": "Добавить локальную статическую DNS-запись с IPv4-адресом на роутере Keenetic.",
+      "fields": {
+        "entry_id": {
+          "name": "Интеграция",
+          "description": "Экземпляр интеграции Keenetic для нужного роутера."
+        },
+        "domain": {
+          "name": "Имя хоста",
+          "description": "DNS-имя, которое нужно добавить."
+        },
+        "address": {
+          "name": "IPv4-адрес",
+          "description": "IPv4-адрес для этого DNS-имени."
+        }
+      }
+    },
+    "delete_dns_record": {
+      "name": "Удалить статическую DNS-запись",
+      "description": "Удалить записи по DNS-имени или выбрать конкретную запись по IPv4-адресу.",
+      "fields": {
+        "entry_id": {
+          "name": "Интеграция",
+          "description": "Экземпляр интеграции Keenetic для нужного роутера."
+        },
+        "domain": {
+          "name": "Имя хоста",
+          "description": "DNS-имя, которое нужно удалить."
+        },
+        "address": {
+          "name": "IPv4-адрес",
+          "description": "Оставьте поле пустым, чтобы удалить все записи с этим именем."
+        }
+      }
+    },
     "request_api": {
       "name": "Выполнить запрос.",
       "description": "Выполнить прямой запрос к Keenetic API.",
@@ -278,6 +389,14 @@
       },
       "power_usb": {
         "name": "USB port {number}"
+      }
+    }
+  },
+  "selector": {
+    "auth_method": {
+      "options": {
+        "password": "Логин и пароль",
+        "token": "API-токен"
       }
     }
   }

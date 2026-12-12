@@ -13,8 +13,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.const import CONF_HOST
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import ConfigEntryAuthFailed
 
-from .keenetic import Router
+from .keenetic import KeeneticAuthError, Router
 from .const import (
     DOMAIN, 
     FW_SANDBOX,
@@ -42,6 +43,7 @@ class KeeneticRouterCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=f"{DOMAIN}-{self._host}-full",
             update_interval=timedelta(seconds=update_interval),
         )
@@ -51,6 +53,8 @@ class KeeneticRouterCoordinator(DataUpdateCoordinator):
         _errr = None
         try:
             full_data = await self.router.custom_request()
+        except KeeneticAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
         except Exception as err:
             _LOGGER.debug(f"{self.router.mac} UpdateFailed _async_update_data (err {err})")
             _errr = err

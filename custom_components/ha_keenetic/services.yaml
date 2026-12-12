@@ -1,3 +1,43 @@
+list_dns_records:
+  fields:
+    entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: ha_keenetic
+create_dns_record:
+  fields:
+    entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: ha_keenetic
+    domain:
+      required: true
+      example: nas.example
+      selector:
+        text:
+    address:
+      required: true
+      example: 192.0.2.10
+      selector:
+        text:
+delete_dns_record:
+  fields:
+    entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: ha_keenetic
+    domain:
+      required: true
+      example: nas.example
+      selector:
+        text:
+    address:
+      example: 192.0.2.10
+      selector:
+        text:
 request_api:
   fields:
     device_id:

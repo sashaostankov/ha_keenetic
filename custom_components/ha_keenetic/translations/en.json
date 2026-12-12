@@ -3,23 +3,48 @@
     "abort": {
       "already_configured": "Device is already configured!",
       "no_host": "Discovery did not provide a router address",
-      "not_keenetic": "Discovered device is not a Keenetic router"
+      "not_keenetic": "Discovered device is not a Keenetic router",
+      "wrong_router": "The address points to a different router",
+      "reauth_successful": "Credentials updated"
     },
     "error": {
+      "invalid_auth": "The router refused authentication. Check the credentials and the selected method.",
+      "invalid_token": "Enter the API token as copied from Keenetic.",
+      "token_unauthorized": "Keenetic did not accept the API token (HTTP 401).",
+      "token_forbidden": "Keenetic denied access to the API request (HTTP 403).",
       "cannot_connect": "Failed to connect",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "invalid_address": "Enter a valid HTTP or HTTPS address and port.",
+      "invalid_certificate": "The router certificate could not be verified. Check the address or the configured SHA-256 fingerprint.",
+      "invalid_fingerprint": "Enter a 64-digit hexadecimal SHA-256 fingerprint for an HTTPS address."
     },
     "step": {
       "user": {
         "data": {
           "host": "Host",
           "port": "Port",
+          "verify_ssl": "Verify TLS certificate",
+          "auth_method": "Authentication method",
           "username": "Username",
           "password": "Password",
-          "ssl": "Use SSL",
-          "scan_interval": "Scan interval (seconds)"
+          "api_token": "API token",
+          "tls_fingerprint": "TLS certificate SHA-256 fingerprint"
         },
-        "description": "Enter your Keenetic router credentials."
+        "description": "Enter the router IP address or host name and the credentials for the selected method. Use https:// for HTTPS.",
+        "data_description": {
+          "host": "Enter a valid IPv4 address, IPv6 address, or host name. Use https:// to select HTTPS.",
+          "port": "Leave blank to use 80 for HTTP or 443 for HTTPS. If the address includes a port, that port is used.",
+          "tls_fingerprint": "Optional. Use a fingerprint from a trusted copy of the router certificate when the certificate cannot be verified against the IP address."
+        }
+      },
+      "reauth_confirm": {
+        "description": "Enter new credentials for {name}.",
+        "data": {
+          "auth_method": "Authentication method",
+          "username": "Username",
+          "password": "Password",
+          "api_token": "API token"
+        }
       }
     }
   },
@@ -28,7 +53,15 @@
       "integration_not_setup": "Integration is not set up"
     },
     "error": {
-      "cannot_connect": "Failed to connect"
+      "invalid_auth": "The router refused authentication. Check the credentials and the selected method.",
+      "invalid_token": "Enter the API token as copied from Keenetic.",
+      "token_unauthorized": "Keenetic did not accept the API token (HTTP 401).",
+      "token_forbidden": "Keenetic denied access to the API request (HTTP 403).",
+      "cannot_connect": "Failed to connect",
+      "unknown": "Unexpected error",
+      "invalid_address": "Enter a valid HTTP or HTTPS address and port.",
+      "invalid_certificate": "The router certificate could not be verified. Check the address or the configured SHA-256 fingerprint.",
+      "invalid_fingerprint": "Enter a 64-digit hexadecimal SHA-256 fingerprint for an HTTPS address."
     },
     "step": {
       "init": {
@@ -43,13 +76,21 @@
         }
       },
       "configure_connection": {
-        "description": "Edit router connection settings. The new settings are checked before they are saved.",
+        "description": "Edit the connection and enter the credentials for the selected method. The connection is checked before you save.",
         "data": {
           "host": "Host",
           "port": "Port",
+          "verify_ssl": "Verify TLS certificate",
+          "auth_method": "Authentication method",
           "username": "Username",
           "password": "Password",
-          "ssl": "Use SSL"
+          "api_token": "API token",
+          "tls_fingerprint": "TLS certificate SHA-256 fingerprint"
+        },
+        "data_description": {
+          "host": "Enter a valid IPv4 address, IPv6 address, or host name. Use https:// to select HTTPS.",
+          "port": "Leave blank to use 80 for HTTP or 443 for HTTPS. If the address includes a port, that port is used.",
+          "tls_fingerprint": "Optional. Use a fingerprint from a trusted copy of the router certificate when the certificate cannot be verified against the IP address."
         }
       },
       "configure_general": {
@@ -109,7 +150,73 @@
       }
     }
   },
+  "exceptions": {
+    "dns_router_unavailable": {
+      "message": "The selected Keenetic integration entry is unavailable."
+    },
+    "dns_read_failed": {
+      "message": "Could not read the static DNS records from Keenetic."
+    },
+    "dns_invalid_domain": {
+      "message": "Enter a valid DNS hostname, such as nas.example. Use Punycode for internationalized names."
+    },
+    "dns_invalid_address": {
+      "message": "Enter a valid IPv4 address, such as 192.0.2.10."
+    },
+    "dns_write_failed": {
+      "message": "Keenetic did not confirm the requested DNS change."
+    },
+    "dns_persist_failed": {
+      "message": "Keenetic accepted the DNS change, but saving the configuration could not be confirmed."
+    }
+  },
   "services": {
+    "list_dns_records": {
+      "name": "List static DNS records",
+      "description": "Read the local static DNS records configured on the Keenetic router.",
+      "fields": {
+        "entry_id": {
+          "name": "Integration",
+          "description": "Keenetic integration entry for the router to query."
+        }
+      }
+    },
+    "create_dns_record": {
+      "name": "Create a static DNS record",
+      "description": "Add a local static IPv4 DNS record on the Keenetic router.",
+      "fields": {
+        "entry_id": {
+          "name": "Integration",
+          "description": "Keenetic integration entry for the router to change."
+        },
+        "domain": {
+          "name": "Hostname",
+          "description": "DNS hostname to add."
+        },
+        "address": {
+          "name": "IPv4 address",
+          "description": "IPv4 address assigned to the hostname."
+        }
+      }
+    },
+    "delete_dns_record": {
+      "name": "Delete a static DNS record",
+      "description": "Delete static DNS records by hostname, or select a specific record by IPv4 address.",
+      "fields": {
+        "entry_id": {
+          "name": "Integration",
+          "description": "Keenetic integration entry for the router to change."
+        },
+        "domain": {
+          "name": "Hostname",
+          "description": "DNS hostname to delete."
+        },
+        "address": {
+          "name": "IPv4 address",
+          "description": "Leave blank to delete all records for this hostname."
+        }
+      }
+    },
     "request_api": {
       "name": "Run API request",
       "description": "Run a direct request against the Keenetic API.",
@@ -281,6 +388,14 @@
       },
       "power_usb": {
         "name": "USB port {number}"
+      }
+    }
+  },
+  "selector": {
+    "auth_method": {
+      "options": {
+        "password": "Username and password",
+        "token": "API token"
       }
     }
   }

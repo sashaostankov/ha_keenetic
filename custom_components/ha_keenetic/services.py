@@ -6,7 +6,6 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
-    ServiceResponse,
     SupportsResponse,
     callback,
 )
