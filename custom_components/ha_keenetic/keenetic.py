@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 from hashlib import md5, sha256
+from ipaddress import ip_address
+from urllib.parse import ParseResult, urlparse
 from collections.abc import Mapping
 from typing import Literal, Any
 import asyncio
 import aiohttp
 import logging
+import re
 import aiofiles.os
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -23,6 +26,33 @@ _LOGGER = logging.getLogger(__name__)
 
 class KeeneticResponseError(aiohttp.ClientError):
     """The router returned an unexpected response to a data request."""
+
+
+class KeeneticAddressError(aiohttp.ClientError):
+    """The configured router address or port is invalid."""
+
+
+class KeeneticFingerprintError(aiohttp.ClientError):
+    """The configured TLS fingerprint is invalid."""
+
+
+class KeeneticAuthError(aiohttp.ClientError):
+    """The router refused authentication or did not offer the legacy challenge."""
+
+
+class KeeneticTokenFormatError(KeeneticAuthError):
+    """The submitted value cannot be sent as an API token."""
+
+
+class KeeneticTokenRejected(KeeneticAuthError):
+    """An authenticated request received an HTTP access refusal."""
+
+    def __init__(self, status: int, endpoint: str, detail: str = "") -> None:
+        self.status = status
+        # Report only a Keenetic error code, not the contents of the header.
+        match = re.search(r"\b0x[0-9a-fA-F]{4}\b", detail)
+        code = f", code {match[0]}" if match else ""
+        super().__init__(f"Keenetic refused token access to {endpoint} (HTTP {status}{code})")
 
 
 @dataclass
@@ -125,6 +155,53 @@ LIST_INTERFACES_PUBLIC = [
     "Ethernet",
 ]
 
+def parse_router_address(address: str | None) -> ParseResult | None:
+    """Parse saved addresses, including legacy unbracketed IPv6 literals."""
+    if not isinstance(address, str) or not address.strip():
+        return None
+    try:
+        address = address.strip()
+        parsed = urlparse(address if "://" in address else f"//{address}")
+        userinfo, separator, authority = parsed.netloc.rpartition("@")
+        if not separator:
+            authority = parsed.netloc
+        if not authority.startswith("[") and authority.count(":") > 1:
+            # An unbracketed IPv6 literal has no unambiguous embedded port.
+            # Keep its full address; the entry's separate port is unchanged.
+            ip_address(authority)
+            prefix = f"{userinfo}@" if separator else ""
+            parsed = parsed._replace(netloc=f"{prefix}[{authority}]")
+        if not parsed.hostname:
+            return None
+        # urllib defers invalid-port errors until this property is accessed.
+        if parsed.port is not None and not 0 < parsed.port <= 65535:
+            return None
+        return parsed
+    except (TypeError, ValueError):
+        return None
+
+
+def _router_url(address: str, port: int | None, legacy_ssl: bool) -> str:
+    """Build the base HTTP(S) URL for a host name or IP literal."""
+    parsed = parse_router_address(address)
+    if parsed is None or parsed.scheme not in ("", "http", "https"):
+        raise KeeneticAddressError("Enter an HTTP or HTTPS router address")
+    if parsed.username is not None or parsed.password is not None:
+        raise KeeneticAddressError("Enter credentials separately from the router URL")
+    if parsed.query or parsed.fragment:
+        raise KeeneticAddressError("The router address cannot contain a query or fragment")
+    scheme = parsed.scheme or ("https" if legacy_ssl else "http")
+    if port is not None and not 0 < port <= 65535:
+        raise KeeneticAddressError("Invalid Keenetic port")
+    default_port = 443 if scheme == "https" else 80
+    authority = parsed.netloc
+    if parsed.port is None:
+        authority = f"{authority}:{port or default_port}"
+    return parsed._replace(
+        scheme=scheme, netloc=authority, path=parsed.path.rstrip("/")
+    ).geturl()
+
+
 class Router:
     def __init__(
         self, 
@@ -132,14 +209,31 @@ class Router:
         username="admin", 
         password="admin", 
         host="192.168.1.1", 
-        port: int = 80, 
-        ssl: bool | None = False,
+        port: int | None = None,
+        ssl: bool = False,
+        *,
+        token: str | None = None,
+        tls_fingerprint: str = "",
         ):
         self._session = session
         self.host = host
-        self.url_router = f'{host}:{port}'
+        self.url_router = _router_url(host, port, ssl)
+        self._fingerprint = None
+        if tls_fingerprint.strip():
+            digest = tls_fingerprint.strip().replace(":", "")
+            if not self.url_router.startswith("https://") or not re.fullmatch(
+                r"[0-9a-fA-F]{64}", digest
+            ):
+                raise KeeneticFingerprintError("HTTPS requires a SHA-256 certificate fingerprint")
+            self._fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
         self._username = username
         self._password = password
+        if token is not None and (
+            not token or any(not 33 <= ord(char) <= 126 for char in token)
+        ):
+            raise KeeneticTokenFormatError("Invalid Keenetic API token format")
+        self._token = token
+        self._auth_lock = asyncio.Lock()
         self.request_interface = {}
 
         self._mac = ""
@@ -197,6 +291,7 @@ class Router:
         self._serial_number = data_show_identification["serial"]
 
         data_show_version = await self.show_version()
+        self.vendor = data_show_version.get("vendor", "Keenetic")
         self._model = data_show_version["model"]
         self._hw_id = data_show_version["hw_id"]
         self._fw_version = data_show_version.get("title", "")
@@ -321,14 +416,27 @@ class Router:
             return {}
 
     async def async_download_file(self, download_url, folder):
+        request_options = {}
+        if download_url.startswith(f"{self.url_router}/"):
+            if self._fingerprint is not None:
+                request_options.update(ssl=self._fingerprint, allow_redirects=False)
+            if self._token is not None:
+                request_options.update(
+                    headers={"X-NDMA-TKN": self._token}, allow_redirects=False
+                )
         try:
             await aiofiles.os.makedirs(folder, exist_ok=True)
-            async with self._session.get(download_url, timeout=180) as response:
-                    if response.status != 200:
-                        raise Exception('Got non-200 response!')
-                    async with aiofiles.open(f"{folder}/{self._mac.replace(':', '')}-{response.content_disposition.filename}", 'wb') as file:
-                        async for data, _ in response.content.iter_chunks():
-                            await file.write(data)
+            async with self._session.get(download_url, timeout=180, **request_options) as response:
+                if "headers" in request_options and response.status in (401, 403):
+                    endpoint = download_url.removeprefix(self.url_router)
+                    raise KeeneticTokenRejected(
+                        response.status, endpoint, response.headers.get("X-Detail", "")
+                    )
+                if response.status != 200:
+                    raise Exception('Got non-200 response!')
+                async with aiofiles.open(f"{folder}/{self._mac.replace(':', '')}-{response.content_disposition.filename}", 'wb') as file:
+                    async for data, _ in response.content.iter_chunks():
+                        await file.write(data)
         except asyncio.TimeoutError as err:
             raise Exception("TimeoutError") from err
         return True
@@ -337,16 +445,35 @@ class Router:
         self,
         method: str,
         endpoint: str,
-        json: Mapping[str, Any] | None = None,
-        headers: str | None = None,
+        json: Mapping[str, Any] | list[Mapping[str, Any]] | str | None = None,
+        headers: Mapping[str, str] | None = None,
         *,
         expect_object: bool = False,
     ) -> Any:
         url = self.url_router + endpoint
+        request_options = {"headers": headers}
+        if self._token is not None or self._fingerprint is not None:
+            # The custom header would survive an aiohttp redirect to another origin.
+            if not endpoint.startswith("/"):
+                raise KeeneticResponseError("Keenetic API endpoint must start with /")
+            request_options["allow_redirects"] = False
+        if self._token is not None:
+            request_options["headers"] = {**(headers or {}), "X-NDMA-TKN": self._token}
+        if self._fingerprint is not None:
+            request_options["ssl"] = self._fingerprint
         try:
-            _LOGGER.debug(f'{self._mac} request - {endpoint} - {json}')
-            async with self._session.request(method=method, url=url, json=json, headers=headers) as res:
+            _LOGGER.debug("%s request - %s %s", self._mac, method, endpoint)
+            async with self._session.request(method=method, url=url, json=json, **request_options) as res:
                 _LOGGER.debug(f'{self._mac} status - {endpoint} {res.status}')
+                if self._token is not None:
+                    if res.status in (401, 403):
+                        raise KeeneticTokenRejected(
+                            res.status, endpoint, res.headers.get("X-Detail", "")
+                        )
+                    if res.status >= 300:
+                        raise KeeneticResponseError(f"Keenetic request failed (HTTP {res.status})")
+                elif endpoint == "/auth":
+                    return res
                 result = res
                 try:
                     if res.status == 200 and res.content_type == 'application/json':
@@ -365,7 +492,7 @@ class Router:
                     )
                 return result
         except asyncio.TimeoutError as err:
-            raise Exception("TimeoutError") from err
+            raise asyncio.TimeoutError("Keenetic API request timed out") from err
 
     async def get_wifi_interfaces(self):
         """Get information about WiFi interfaces."""
@@ -446,7 +573,7 @@ class Router:
         self,
         method: str,
         endpoint: str,
-        json: Mapping[str, Any] | None = None,
+        json: Mapping[str, Any] | list[Mapping[str, Any]] | str | None = None,
         *,
         expect_object: bool = False,
     ):
@@ -454,16 +581,27 @@ class Router:
         return await self.reguest_api(method, endpoint, json, expect_object=expect_object)
 
     async def auth(self):
-        response = await self.reguest_api("get", "/auth")
-        if response.status == 401:
-            password = f"{self._username}:{response.headers['X-NDM-Realm']}:{self._password}"
-            password = md5(password.encode("utf-8"))
-            password = response.headers["X-NDM-Challenge"] + password.hexdigest()
-            password = sha256(password.encode("utf-8")).hexdigest()
-            response = await self.reguest_api("post", "/auth", json={"login": self._username, "password": password})
+        if self._token is not None:
+            return True
+
+        async with self._auth_lock:
+            response = await self.reguest_api("get", "/auth")
             if response.status == 401:
-                raise Exception(response)
-        return response.status == 200
+                realm = response.headers.get("X-NDM-Realm")
+                challenge = response.headers.get("X-NDM-Challenge")
+                if not realm or not challenge:
+                    raise KeeneticAuthError("Keenetic did not offer the legacy password challenge")
+                credentials = f"{self._username}:{realm}:{self._password}"
+                digest = md5(credentials.encode("utf-8")).hexdigest()
+                password = sha256((challenge + digest).encode("utf-8")).hexdigest()
+                response = await self.reguest_api(
+                    "post", "/auth", json={"login": self._username, "password": password}
+                )
+            if response.status in (401, 403):
+                raise KeeneticAuthError(f"Keenetic rejected password authentication (HTTP {response.status})")
+            if response.status != 200:
+                raise KeeneticResponseError(f"Keenetic authentication failed (HTTP {response.status})")
+            return True
 
     async def components_list(self):
         # KeeneticOS can return an empty response when this POST has no body.
