@@ -38,7 +38,7 @@ Home Assistant custom integration for Keenetic routers. It talks to the local Ke
 
 ## Keenetic Access
 
-The integration connects to the router web API over HTTP or HTTPS using the host, port, username, and password configured in Home Assistant. Use a local router address whenever possible and avoid exposing the router interface outside your trusted network.
+The integration connects to the router web API over HTTP or HTTPS using the host, port, and credentials configured in Home Assistant. Use a local router address whenever possible and avoid exposing the router interface outside your trusted network.
 
 Security note: Wi-Fi QR code entities include the Wi-Fi password by design. Do not use the same password for Wi-Fi networks and the Keenetic administrator account.
 
@@ -57,11 +57,16 @@ For manual setup:
 1. Go to "Settings" > "Devices & services".
 2. Click "+ ADD INTEGRATION".
 3. Search for "Keenetic Router".
-4. Enter router address, port, username, password, and SSL option.
+4. Enter the router IP address or host name. Use `https://` to select HTTPS. For new addresses without a scheme, token authentication defaults to HTTPS and password authentication to HTTP. Explicit HTTP sends the token in clear text. Leave **Port** blank to use 80 for HTTP or 443 for HTTPS, or specify a port in the URL or the port field.
+5. Under **Authentication method**, choose **API token** or **Username and password**, then enter the corresponding credentials.
+
+In KeeneticOS 5.2 and later, open **Management → Users and Access → Access Tokens** to generate a token. Copy it into Home Assistant while Keenetic still displays it. The API token and password fields mask input. Re-enter your credentials when editing a connection. [Keenetic access tokens](https://support.keenetic.com/peak/kn-2710/en/145107-access-tokens.html)
+
+If the router has a KeenDNS or CrazeDNS name, use that name with `https://` and port **443** (the default for HTTPS). Leave certificate verification enabled. This setup successfully added a Keenetic Peak KN-2710 running KeeneticOS 5.2.1 to Home Assistant with an API token. On that router, token requests over HTTP to the IP returned 403, and HTTPS to the IP stopped during the TLS handshake. [Connection test results](docs/KEENETIC_API.md#токенный-доступ-на-kn-2710)
+
+Direct access by IP depends on the router's firmware and access settings. For HTTPS by IP, a SHA-256 fingerprint from a trusted copy can verify a certificate the router presents. The router must complete the TLS handshake and present its certificate.
 
 ![Integration search](images/1-1.png)
-
-![Connection form](images/2.png)
 
 ![Successful connection](images/3.png)
 
@@ -69,7 +74,7 @@ For manual setup:
 
 After setup, open integration options. The options are split into sections:
 
-- Connection: router address, port, username, password, and SSL mode.
+- **Connection** edits the address, port, authentication method, and TLS verification. Open this section to rotate a token or update the address of a token-authenticated router.
 - General: polling interval and current router diagnostics.
 - Sensors: diagnostic sensor groups to create or remove.
 - Wi-Fi: QR code image entities for all or selected Wi-Fi networks.

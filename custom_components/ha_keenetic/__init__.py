@@ -1,10 +1,11 @@
 """The Keenetic API integration."""
 
 from __future__ import annotations
+import asyncio
 import logging
-from aiohttp import CookieJar, ClientTimeout, ClientError
+from collections.abc import Mapping
+from aiohttp import ClientError, ClientTimeout, CookieJar, DummyCookieJar
 from typing import Any
-from datetime import timedelta
 
 from homeassistant.const import (
     CONF_HOST,
@@ -18,7 +19,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import aiohttp_client
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import device_registry as dr
@@ -29,8 +30,13 @@ from .coordinator import (
     KeeneticRouterFirmwareCoordinator, 
     KeeneticRouterRcInterfaceCoordinator
 )
-from .keenetic import Router
+from .keenetic import KeeneticAuthError, Router
 from .const import (
+    AUTH_PASSWORD,
+    AUTH_TOKEN,
+    CONF_API_TOKEN,
+    CONF_AUTH_METHOD,
+    CONF_TLS_FINGERPRINT,
     DOMAIN, 
     DEFAULT_SCAN_INTERVAL, 
     MIN_SCAN_INTERVAL,
@@ -78,7 +84,12 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
-    client = await get_api(hass, entry.data)
+    try:
+        client = await get_api(hass, entry.data, entry=entry)
+    except KeeneticAuthError as err:
+        raise ConfigEntryAuthFailed(str(err)) from err
+    except (ClientError, asyncio.TimeoutError) as err:
+        raise ConfigEntryNotReady("Could not connect to Keenetic") from err
 
     # Keep the original config-entry unique ID: it forms part of existing
     # entity unique IDs. Store the router's authenticated serial separately so
@@ -137,20 +148,41 @@ async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEnt
     return True
 
 
-async def get_api(hass: HomeAssistant, data: dict[str, Any]) -> Router:
-    kwargs: dict[str, Any] = {
-            "timeout": ClientTimeout(total=REQUEST_TIMEOUT),
-            "cookie_jar": CookieJar(unsafe=True),
-        }
-    session = aiohttp_client.async_create_clientsession(hass, data[CONF_SSL], **kwargs)
-    client = Router(
-        session = session,
-        username=data[CONF_USERNAME],
-        password=data[CONF_PASSWORD],
-        host=data[CONF_HOST],
-        port=data[CONF_PORT],
+async def get_api(
+    hass: HomeAssistant, data: Mapping[str, Any], *, entry: ConfigEntry | None = None
+) -> Router:
+    """Set up a runtime client or read router metadata for a config flow."""
+    use_token = data.get(CONF_AUTH_METHOD, AUTH_PASSWORD) == AUTH_TOKEN
+    if use_token and not isinstance(data.get(CONF_API_TOKEN), str):
+        raise KeeneticAuthError("Missing Keenetic API token")
+    # Legacy password entries used "ssl" for certificate verification.
+    verify_ssl = data.get(CONF_VERIFY_SSL, True if use_token else data.get(CONF_SSL, True))
+    session = aiohttp_client.async_create_clientsession(
+        hass,
+        verify_ssl=verify_ssl,
+        auto_cleanup=False,
+        timeout=ClientTimeout(total=REQUEST_TIMEOUT),
+        cookie_jar=DummyCookieJar() if use_token else CookieJar(unsafe=True),
     )
-    await client.async_setup_obj()
+    keep_session = False
+    try:
+        client = Router(
+            session=session,
+            username=data.get(CONF_USERNAME, "admin"),
+            password=data.get(CONF_PASSWORD, ""),
+            host=data[CONF_HOST],
+            port=data.get(CONF_PORT),
+            ssl=data.get(CONF_SSL, False) if CONF_VERIFY_SSL not in data else False,
+            token=data.get(CONF_API_TOKEN, "") if use_token else None,
+            tls_fingerprint=data.get(CONF_TLS_FINGERPRINT, ""),
+        )
+        await client.async_setup_obj()
+        if entry is not None:
+            entry.async_on_unload(session.detach)
+            keep_session = True
+    finally:
+        if not keep_session:
+            session.detach()
     return client
 
 
